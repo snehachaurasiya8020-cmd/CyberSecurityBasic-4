@@ -1,9 +1,9 @@
 # Synthetic LogSentry key-value authentication sample
-2026-12-26T10:00:00 user=admin ip=203.0.113.10 status=failed
-2026-12-26T10:00:20 user=admin ip=203.0.113.10 status=failed
-2026-12-26T10:00:40 user=root ip=203.0.113.10 status=failed
-2026-12-26T10:01:00 user=admin ip=203.0.113.10 status=failed
-2026-12-26T10:01:20 user=root ip=203.0.113.10 status=failed
-2026-12-26T10:02:00 user=alice ip=198.51.100.23 status=accepted
+2026-12-26T10:00:00 user=demo-admin ip=203.0.113.10 status=failed
+2026-12-26T10:00:20 user=demo-admin ip=203.0.113.10 status=failed
+2026-12-26T10:00:40 user=demo-root ip=203.0.113.10 status=failed
+2026-12-26T10:01:00 user=demo-admin ip=203.0.113.10 status=failed
+2026-12-26T10:01:20 user=demo-root ip=203.0.113.10 status=failed
+2026-12-26T10:02:00 user=demo-analyst ip=198.51.100.23 status=accepted
 this is intentionally malformed
-2026-13-99T10:02:00 user=bad ip=203.0.113.99 status=failed
+2026-13-99T10:02:00 user=demo-invalid ip=203.0.113.99 status=failed

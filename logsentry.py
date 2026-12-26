@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import argparse
+import csv
+import ipaddress
 import json
 import re
 import sys
@@ -14,17 +16,19 @@ from pathlib import Path
 from typing import Iterable
 
 
-_KEY_VALUE_RE = re.compile(
-    r"(?P<timestamp>\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)"
-    r".*?\buser=(?P<user>\S+).*?\bip=(?P<ip>[0-9a-fA-F:.]+).*?"
+ALERT_FIELDS = ("time", "ip", "user", "count", "rule_name")
+_SAMPLE_RE = re.compile(
+    r"^\s*(?P<timestamp>\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}"
+    r"(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?)"
+    r".*?\buser=(?P<user>\S+).*?\bip=(?P<ip>\S+).*?"
     r"\bstatus=(?P<status>failed|accepted)\b",
     re.IGNORECASE,
 )
-_OPENSSH_RE = re.compile(
-    r"^(?P<month>[A-Z][a-z]{2})\s+(?P<day>\d{1,2})\s+"
+_AUTHLOG_RE = re.compile(
+    r"^\s*(?P<month>[A-Z][a-z]{2})\s+(?P<day>\d{1,2})\s+"
     r"(?P<clock>\d{2}:\d{2}:\d{2})\s+\S+\s+sshd(?:\[\d+\])?:\s+"
     r"(?P<action>Failed|Accepted) password for "
-    r"(?:invalid user )?(?P<user>\S+) from (?P<ip>[0-9a-fA-F:.]+)\b",
+    r"(?:invalid user )?(?P<user>\S+) from (?P<ip>\S+)",
     re.IGNORECASE,
 )
 
@@ -38,48 +42,80 @@ class LogEvent:
     format: str
 
 
-def parse_log_line(line: str, year: int | None = None) -> LogEvent | None:
-    """Parse one supported authentication-log line into the common schema."""
-    match = _KEY_VALUE_RE.search(line)
-    if match:
-        try:
-            raw_timestamp = match.group("timestamp").replace("Z", "+00:00")
-            parsed_timestamp = datetime.fromisoformat(raw_timestamp)
-            if parsed_timestamp.tzinfo is not None:
-                parsed_timestamp = parsed_timestamp.astimezone(timezone.utc).replace(tzinfo=None)
-            timestamp = parsed_timestamp.isoformat()
-        except ValueError:
-            return None
-        return LogEvent(
-            timestamp=timestamp,
-            user=match.group("user"),
-            ip=match.group("ip"),
-            status=match.group("status").lower(),
-            format="key_value",
+def _validated_ip(value: str) -> str | None:
+    try:
+        return str(ipaddress.ip_address(value))
+    except ValueError:
+        return None
+
+
+def _parse_sample_line(line: str) -> LogEvent | None:
+    match = _SAMPLE_RE.search(line)
+    if match is None:
+        return None
+    ip = _validated_ip(match.group("ip"))
+    if ip is None:
+        return None
+    try:
+        raw_timestamp = match.group("timestamp").replace("Z", "+00:00")
+        timestamp = datetime.fromisoformat(raw_timestamp)
+        if timestamp.tzinfo is not None:
+            timestamp = timestamp.astimezone(timezone.utc).replace(tzinfo=None)
+    except ValueError:
+        return None
+    return LogEvent(
+        timestamp=timestamp.isoformat(),
+        user=match.group("user"),
+        ip=ip,
+        status=match.group("status").lower(),
+        format="sample",
+    )
+
+
+def _parse_authlog_line(line: str, year: int | None = None) -> LogEvent | None:
+    match = _AUTHLOG_RE.search(line)
+    if match is None:
+        return None
+    ip = _validated_ip(match.group("ip"))
+    if ip is None:
+        return None
+    try:
+        timestamp = datetime.strptime(
+            f"{year or datetime.now().year} {match.group('month')} "
+            f"{match.group('day')} {match.group('clock')}",
+            "%Y %b %d %H:%M:%S",
         )
-
-    match = _OPENSSH_RE.search(line)
-    if match:
-        try:
-            parsed = datetime.strptime(
-                f"{year or datetime.now().year} {match.group('month')} "
-                f"{match.group('day')} {match.group('clock')}",
-                "%Y %b %d %H:%M:%S",
-            )
-        except ValueError:
-            return None
-        return LogEvent(
-            timestamp=parsed.isoformat(),
-            user=match.group("user"),
-            ip=match.group("ip"),
-            status=match.group("action").lower(),
-            format="openssh",
-        )
-    return None
+    except ValueError:
+        return None
+    return LogEvent(
+        timestamp=timestamp.isoformat(),
+        user=match.group("user"),
+        ip=ip,
+        status=match.group("action").lower(),
+        format="authlog",
+    )
 
 
-def parse_log_files(paths: Iterable[Path]) -> tuple[list[LogEvent], int]:
-    """Read one or more log files; return parsed events and malformed-line count."""
+def parse_log_line(
+    line: str, year: int | None = None, format: str = "auto"
+) -> LogEvent | None:
+    """Parse one sample or Linux auth.log line into the common event schema."""
+    if format not in {"auto", "sample", "authlog"}:
+        raise ValueError("format must be 'auto', 'sample', or 'authlog'")
+    if format in {"auto", "sample"}:
+        event = _parse_sample_line(line)
+        if event is not None or format == "sample":
+            return event
+    return _parse_authlog_line(line, year)
+
+
+def parse_log_files(
+    paths: Iterable[Path], format: str = "auto"
+) -> tuple[list[LogEvent], int]:
+    """Read log files and return normalized events plus malformed-line count."""
+    if format not in {"auto", "sample", "authlog"}:
+        raise ValueError("format must be 'auto', 'sample', or 'authlog'")
+
     events: list[LogEvent] = []
     malformed = 0
     for path in paths:
@@ -87,7 +123,7 @@ def parse_log_files(paths: Iterable[Path]) -> tuple[list[LogEvent], int]:
             for line in log_file:
                 if not line.strip() or line.lstrip().startswith("#"):
                     continue
-                event = parse_log_line(line)
+                event = parse_log_line(line, format=format)
                 if event is None:
                     malformed += 1
                 else:
@@ -105,44 +141,50 @@ def _event_datetime(event: LogEvent) -> datetime:
 def analyze_events(
     events: Iterable[LogEvent], window_minutes: int = 5, threshold: int = 5
 ) -> dict:
-    """Summarize failed logins and identify IPs exceeding a sliding-window threshold."""
+    """Summarize failures and flag IPs exceeding a sliding-window threshold."""
     if window_minutes <= 0 or threshold <= 0:
         raise ValueError("window_minutes and threshold must be positive")
 
     all_events = list(events)
-    failures_by_ip: dict[str, list[datetime]] = defaultdict(list)
+    failures_by_ip: dict[str, list[tuple[datetime, str]]] = defaultdict(list)
     for event in all_events:
         if event.status == "failed":
-            failures_by_ip[event.ip].append(_event_datetime(event))
+            failures_by_ip[event.ip].append((_event_datetime(event), event.user))
 
     top_failed_ips = [
         {"ip": ip, "failure_count": count}
-        for ip, count in Counter(event.ip for event in all_events if event.status == "failed")
-        .most_common(5)
+        for ip, count in Counter(
+            event.ip for event in all_events if event.status == "failed"
+        ).most_common(5)
     ]
 
     flagged_ips = []
+    alerts = []
     window = timedelta(minutes=window_minutes)
-    for ip, timestamps in failures_by_ip.items():
-        timestamps.sort()
+    rule_name = "brute_force_detection"
+    for ip, failures in failures_by_ip.items():
+        failures.sort(key=lambda item: item[0])
         left = 0
         best_start = 0
         best_end = -1
-        for right, timestamp in enumerate(timestamps):
-            while timestamp - timestamps[left] > window:
+        for right, (timestamp, _) in enumerate(failures):
+            while timestamp - failures[left][0] > window:
                 left += 1
             if right - left > best_end - best_start:
                 best_start, best_end = left, right
 
         count_in_window = best_end - best_start + 1
         if count_in_window >= threshold:
+            start_time = failures[best_start][0].isoformat()
+            end_time = failures[best_end][0].isoformat()
+            window_users = sorted({user for _, user in failures[best_start : best_end + 1]})
             flagged_ips.append(
                 {
                     "ip": ip,
-                    "failure_count": len(timestamps),
+                    "failure_count": len(failures),
                     "window_failure_count": count_in_window,
-                    "window_start": timestamps[best_start].isoformat(),
-                    "window_end": timestamps[best_end].isoformat(),
+                    "window_start": start_time,
+                    "window_end": end_time,
                     "risk_explanation": (
                         f"{count_in_window} failed authentication attempts from this IP "
                         f"occurred within {window_minutes} minutes, which may indicate "
@@ -155,8 +197,18 @@ def analyze_events(
                     ),
                 }
             )
+            alerts.append(
+                {
+                    "time": f"{start_time} to {end_time}",
+                    "ip": ip,
+                    "user": ", ".join(window_users),
+                    "count": count_in_window,
+                    "rule_name": rule_name,
+                }
+            )
 
     flagged_ips.sort(key=lambda item: (-item["window_failure_count"], item["ip"]))
+    alerts.sort(key=lambda item: (-item["count"], item["ip"]))
     return {
         "summary": {
             "total_events": len(all_events),
@@ -166,6 +218,7 @@ def analyze_events(
         },
         "flagged_ips": flagged_ips,
         "top_failed_ips": top_failed_ips,
+        "alerts": alerts,
     }
 
 
@@ -209,11 +262,39 @@ def render_markdown_report(report: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-def _write_reports(report: dict, json_path: Path | None, markdown_path: Path | None) -> None:
+def _write_reports(
+    report: dict,
+    csv_path: Path | None,
+    json_path: Path | None,
+    markdown_path: Path | None,
+) -> None:
+    if csv_path:
+        with csv_path.open("w", encoding="utf-8", newline="") as csv_file:
+            writer = csv.DictWriter(csv_file, fieldnames=ALERT_FIELDS)
+            writer.writeheader()
+            writer.writerows(report["alerts"])
     if json_path:
-        json_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+        json_path.write_text(
+            json.dumps(report["alerts"], indent=2) + "\n", encoding="utf-8"
+        )
     if markdown_path:
         markdown_path.write_text(render_markdown_report(report), encoding="utf-8")
+
+
+def _print_table(headers: tuple[str, ...], rows: list[tuple[str, ...]]) -> None:
+    widths = [
+        max(len(headers[index]), *(len(row[index]) for row in rows))
+        if rows
+        else len(headers[index])
+        for index in range(len(headers))
+    ]
+    border = "+-" + "-+-".join("-" * width for width in widths) + "-+"
+    print(border)
+    print("| " + " | ".join(value.ljust(widths[index]) for index, value in enumerate(headers)) + " |")
+    print(border)
+    for row in rows:
+        print("| " + " | ".join(value.ljust(widths[index]) for index, value in enumerate(row)) + " |")
+    print(border)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -223,29 +304,75 @@ def main(argv: list[str] | None = None) -> int:
         nargs="+",
         type=Path,
         default=[Path(__file__).with_name("sample_auth.log")],
-        help="log file(s); formats are detected per line",
+        help="log file(s); defaults to sample_auth.log",
+    )
+    parser.add_argument(
+        "--format",
+        choices=("auto", "sample", "authlog"),
+        default="auto",
+        help="auto-detect each line, or parse only sample/authlog format",
     )
     parser.add_argument("--window-minutes", type=int, default=5)
     parser.add_argument("--threshold", type=int, default=5)
-    parser.add_argument("--json-report", type=Path, help="write a JSON alert report")
-    parser.add_argument("--markdown-report", type=Path, help="write a Markdown alert report")
+    parser.add_argument(
+        "--csv-report", type=Path, default=Path("alerts.csv"),
+        help="CSV alert output (default: alerts.csv)",
+    )
+    parser.add_argument(
+        "--json-report", type=Path, default=Path("alerts.json"),
+        help="JSON alert output (default: alerts.json)",
+    )
+    parser.add_argument(
+        "--markdown-report", type=Path, help="optional Markdown summary output"
+    )
     args = parser.parse_args(argv)
 
     try:
-        events, malformed = parse_log_files(args.input)
+        events, malformed = parse_log_files(args.input, format=args.format)
         report = analyze_events(events, args.window_minutes, args.threshold)
-        _write_reports(report, args.json_report, args.markdown_report)
+        _write_reports(
+            report, args.csv_report, args.json_report, args.markdown_report
+        )
+    except FileNotFoundError as exc:
+        missing_path = exc.filename or str(exc)
+        print(f"logsentry: input file not found: {missing_path}", file=sys.stderr)
+        return 2
+    except PermissionError as exc:
+        print(f"logsentry: cannot read or write file: {exc.filename or exc}", file=sys.stderr)
+        return 2
     except (OSError, ValueError) as exc:
         print(f"logsentry: {exc}", file=sys.stderr)
         return 2
 
-    print(f"Parsed {len(events)} events; skipped {malformed} malformed lines.")
-    print("Top failed IPs:")
-    for item in report["top_failed_ips"]:
-        print(f"  {item['ip']}: {item['failure_count']}")
-    print(f"Flagged IPs: {len(report['flagged_ips'])}")
-    if args.json_report:
-        print(f"JSON report: {args.json_report}")
+    flagged_rows = [
+        (
+            item["ip"],
+            str(item["window_failure_count"]),
+            item["window_start"],
+            item["window_end"],
+        )
+        for item in report["flagged_ips"]
+    ]
+    top_rows = [
+        (item["ip"], str(item["failure_count"]))
+        for item in report["top_failed_ips"]
+    ]
+
+    print(
+        f"Parsed {len(events)} events; skipped {malformed} malformed lines "
+        f"from {len(args.input)} file(s)."
+    )
+    if not events:
+        print("No parseable log records found; input may be empty or malformed.")
+    print("\nTop 5 failed IPs")
+    _print_table(("IP", "Failures"), top_rows or [("None", "0")])
+    print("\nBrute-force alerts")
+    _print_table(
+        ("IP", "Window failures", "Window start", "Window end"),
+        flagged_rows or [("None", "0", "-", "-")],
+    )
+    print(f"CSV report: {args.csv_report}")
+    print(f"JSON report: {args.json_report}")
     if args.markdown_report:
         print(f"Markdown report: {args.markdown_report}")
     return 0
